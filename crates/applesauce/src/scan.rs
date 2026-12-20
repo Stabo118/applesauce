@@ -1,7 +1,7 @@
 use crate::progress::Progress;
 use crate::threads::OperationContext;
 use crate::times;
-use std::fs::FileType;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,22 +9,27 @@ fn walk_dir_over(
     path: &Path,
     context: Arc<OperationContext>,
 ) -> jwalk::WalkDirGeneric<((), State)> {
-    let walker = jwalk::WalkDirGeneric::new(path);
+    let walker = jwalk::WalkDirGeneric::new(path).skip_hidden(!context.options().include_hidden);
     walker.process_read_dir(
         move |_depth,
               path: &Path,
               _state,
               entries: &mut Vec<jwalk::Result<jwalk::DirEntry<((), State)>>>| {
             let mut reset_times: Option<State> = None;
+            let dry_run = context.options().dry_run;
             // Remove ignored directories from the list of entries.
             // Also, add the client state to the entry.
             entries.retain_mut(|entry| {
                 if let Ok(entry) = entry {
-                    if entry.file_type().is_dir() && context.is_temp_dir(&entry.path()) {
+                    let entry_path = entry.path();
+                    if entry.file_type().is_dir()
+                        && (context.is_temp_dir(&entry_path)
+                            || crate::matches_exclude(&context.options().exclude, &entry_path))
+                    {
                         return false;
                     }
                     #[allow(clippy::filetype_is_file)]
-                    if entry.file_type().is_file() {
+                    if !dry_run && entry.file_type().is_file() {
                         let reset_times = match &mut reset_times {
                             Some(reset_times) => reset_times,
                             None => reset_times.insert(
@@ -65,14 +70,21 @@ impl<'a, P: Progress + Send + Sync> Walker<'a, P> {
     pub fn run(
         self,
         context: &Arc<OperationContext>,
-        f: impl Fn(FileType, PathBuf, Option<Arc<times::Resetter>>) + Send + Sync,
+        f: impl Fn(Metadata, PathBuf, Option<Arc<times::Resetter>>) + Send + Sync,
     ) {
         for path in self.paths {
+            if context.is_cancelled() {
+                break;
+            }
             let walker = walk_dir_over(path, Arc::clone(context));
             for entry in walker {
+                if context.is_cancelled() {
+                    break;
+                }
                 let mut entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
+                        context.record_error();
                         self.progress
                             .error(Path::new("?"), &format!("error scanning: {e}"));
                         continue;
@@ -82,6 +94,7 @@ impl<'a, P: Progress + Send + Sync> Walker<'a, P> {
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(e) => {
+                        context.record_error();
                         self.progress
                             .error(&path, &format!("error getting metadata: {e}"));
                         continue;
@@ -90,7 +103,7 @@ impl<'a, P: Progress + Send + Sync> Walker<'a, P> {
                 if metadata.is_dir() {
                     continue;
                 }
-                f(metadata.file_type(), path, entry.client_state.take())
+                f(metadata, path, entry.client_state.take())
             }
         }
     }

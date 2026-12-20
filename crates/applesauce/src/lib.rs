@@ -16,6 +16,7 @@ pub mod info;
 pub mod progress;
 pub use applesauce_core::compressor;
 
+mod buf_pool;
 mod rfork_storage;
 mod scan;
 mod seq_queue;
@@ -31,7 +32,8 @@ use std::io::prelude::*;
 use std::mem::MaybeUninit;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
 use std::{io, mem, ptr};
 use tracing::warn;
 
@@ -125,6 +127,8 @@ pub struct Stats {
 
     /// Number of files that were incompressible (only present when compressing)
     pub incompressible_file_count: AtomicU64,
+    /// Number of errors encountered during this operation
+    pub errors: AtomicU64,
 }
 
 impl Stats {
@@ -157,11 +161,19 @@ impl Stats {
         }
     }
 
+    pub(crate) fn add_error(&self) {
+        self.errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn compression_savings(&self) -> f64 {
         let total_file_sizes = self
             .total_file_sizes
             .load(std::sync::atomic::Ordering::Relaxed);
+        if total_file_sizes == 0 {
+            return 0.0;
+        }
         let compressed_size = self
             .compressed_size_final
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -173,6 +185,9 @@ impl Stats {
         let compressed_size_start = self
             .compressed_size_start
             .load(std::sync::atomic::Ordering::Relaxed);
+        if compressed_size_start == 0 {
+            return 0.0;
+        }
         let compressed_size_final = self
             .compressed_size_final
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -182,15 +197,124 @@ impl Stats {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    /// Simulate compression/decompression without modifying files or creating temp directories
+    pub dry_run: bool,
+    /// Include hidden files and directories (starting with `.`)
+    pub include_hidden: bool,
+    /// Skip files smaller than this size in bytes
+    pub min_size: Option<u64>,
+    /// Exclude files and directories matching these glob patterns
+    pub exclude: Vec<String>,
+    /// Recompress files that are already compressed
+    pub force: bool,
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize, bool)> = None;
+
+    while ti < txt.len() {
+        if pi < pat.len() && pat[pi] == '*' {
+            let is_double = pi + 1 < pat.len() && pat[pi + 1] == '*';
+            while pi < pat.len() && pat[pi] == '*' {
+                pi += 1;
+            }
+            star = Some((pi, ti, is_double));
+        } else if pi < pat.len() && ((pat[pi] == '?' && txt[ti] != '/') || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((spi, ref mut sti, is_double)) = star {
+            if !is_double && txt[*sti] == '/' {
+                return false;
+            }
+            *sti += 1;
+            pi = spi;
+            ti = *sti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn matches_path_suffix(pattern: &str, full_path: &str) -> bool {
+    if glob_match(pattern, full_path) {
+        return true;
+    }
+    full_path
+        .char_indices()
+        .any(|(idx, ch)| ch == '/' && glob_match(pattern, &full_path[idx + 1..]))
+}
+
+pub(crate) fn matches_exclude(patterns: &[String], path: &Path) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let full_path = path.to_string_lossy();
+
+    for pattern in patterns {
+        if let Some(mut rest) = pattern.strip_prefix("**/") {
+            while let Some(next) = rest.strip_prefix("**/") {
+                rest = next;
+            }
+            if (!rest.contains('/') && glob_match(rest, &file_name))
+                || matches_path_suffix(rest, &full_path)
+            {
+                return true;
+            }
+        } else if pattern.contains('/') {
+            if pattern.starts_with('/') {
+                if glob_match(pattern, &full_path) {
+                    return true;
+                }
+            } else if matches_path_suffix(pattern, &full_path) {
+                return true;
+            }
+        } else if glob_match(pattern, &file_name) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 pub struct FileCompressor {
     bg_threads: BackgroundThreads,
+    cancel: Arc<AtomicBool>,
 }
 
 impl FileCompressor {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_threads(jobs: usize) -> Self {
+        Self {
+            bg_threads: BackgroundThreads::with_threads(jobs),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[must_use]
+    pub fn cancel_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[tracing::instrument(skip_all)]
@@ -207,6 +331,33 @@ impl FileCompressor {
         P: Progress + Send + Sync,
         P::Task: Send + Sync + 'static,
     {
+        self.recursive_compress_with_options(
+            paths,
+            kind,
+            minimum_compression_ratio,
+            level,
+            progress,
+            verify,
+            ScanOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all)]
+    pub fn recursive_compress_with_options<'a, P>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        kind: Kind,
+        minimum_compression_ratio: f64,
+        level: u32,
+        progress: &P,
+        verify: bool,
+        options: ScanOptions,
+    ) -> Stats
+    where
+        P: Progress + Send + Sync,
+        P::Task: Send + Sync + 'static,
+    {
         self.bg_threads.scan(
             Mode::Compress {
                 kind,
@@ -216,6 +367,8 @@ impl FileCompressor {
             paths,
             progress,
             verify,
+            Arc::clone(&self.cancel),
+            options,
         )
     }
 
@@ -231,12 +384,41 @@ impl FileCompressor {
         P: Progress + Send + Sync,
         P::Task: Send + Sync + 'static,
     {
+        self.recursive_decompress_with_options(
+            paths,
+            manual,
+            progress,
+            verify,
+            ScanOptions::default(),
+        )
+    }
+
+    #[tracing::instrument(skip_all)]
+    pub fn recursive_decompress_with_options<'a, P>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+        manual: bool,
+        progress: &P,
+        verify: bool,
+        options: ScanOptions,
+    ) -> Stats
+    where
+        P: Progress + Send + Sync,
+        P::Task: Send + Sync + 'static,
+    {
         let mode = if manual {
             Mode::DecompressManually
         } else {
             Mode::DecompressByReading
         };
-        self.bg_threads.scan(mode, paths, progress, verify)
+        self.bg_threads.scan(
+            mode,
+            paths,
+            progress,
+            verify,
+            Arc::clone(&self.cancel),
+            options,
+        )
     }
 }
 
@@ -538,5 +720,413 @@ mod tests {
 
         assert!(!info::get(&orig_file).unwrap().is_compressed);
         assert!(!info::get(&second_file).unwrap().is_compressed);
+    }
+
+    #[test]
+    fn decompress_with_verify() {
+        for manual in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let file = dir.path().join("sample.txt");
+            fs::write(&file, vec![b'a'; 128 * 1024]).unwrap();
+
+            let orig_contents = recursive_read(dir.path());
+            let mut fc = FileCompressor::new();
+            let compress_stats =
+                fc.recursive_compress([dir.path()], Kind::default(), 1.0, 2, &NoProgress, true);
+            assert_eq!(
+                compress_stats
+                    .errors
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert!(info::get(&file).unwrap().is_compressed);
+
+            let decompress_stats = fc.recursive_decompress([dir.path()], manual, &NoProgress, true);
+            assert_eq!(
+                decompress_stats
+                    .errors
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            assert!(!info::get(&file).unwrap().is_compressed);
+
+            let new_contents = recursive_read(dir.path());
+            assert_entries_equal(&orig_contents, &new_contents);
+        }
+    }
+
+    #[test]
+    fn missing_path_records_error() {
+        struct RecordingProgress {
+            errors: Mutex<Vec<(PathBuf, String)>>,
+        }
+        impl Progress for RecordingProgress {
+            type Task = NoProgress;
+
+            fn error(&self, path: &Path, message: &str) {
+                self.errors
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), message.to_owned()));
+            }
+
+            fn file_task(&self, _path: &Path, _size: u64) -> Self::Task {
+                NoProgress
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let progress = RecordingProgress {
+            errors: Mutex::new(Vec::new()),
+        };
+
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress(
+            [missing.as_path()],
+            Kind::default(),
+            1.0,
+            2,
+            &progress,
+            false,
+        );
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(progress.errors.lock().unwrap().len(), 1);
+        assert!(!stats.compression_savings().is_nan());
+        assert_eq!(stats.compression_savings(), 0.0);
+        assert!(!stats.compression_change_portion().is_nan());
+        assert_eq!(stats.compression_change_portion(), 0.0);
+    }
+
+    #[test]
+    fn ensure_unchanged_detects_modification() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("target.txt");
+        fs::write(&file, b"original").unwrap();
+        let orig_meta = file.symlink_metadata().unwrap();
+
+        threads::writer::ensure_unchanged(&file, &orig_meta).unwrap();
+
+        // Modify content and size
+        fs::write(&file, b"modified content").unwrap();
+        assert!(threads::writer::ensure_unchanged(&file, &orig_meta).is_err());
+
+        // Replace with a new file (different inode)
+        let orig_meta = file.symlink_metadata().unwrap();
+        let replacement = dir.path().join("replacement.txt");
+        fs::write(&replacement, b"modified content").unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        assert!(threads::writer::ensure_unchanged(&file, &orig_meta).is_err());
+    }
+
+    #[test]
+    fn cancel_stops_and_cleans_temp_dirs() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("compressible.bin");
+        fs::write(&file, vec![0u8; 256 * 1024]).unwrap();
+
+        let orig_contents = recursive_read(dir.path());
+        let mut fc = FileCompressor::new();
+        fc.cancel();
+        let stats =
+            fc.recursive_compress([dir.path()], Kind::default(), 1.0, 2, &NoProgress, false);
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!info::get(&file).unwrap().is_compressed);
+
+        let new_contents = recursive_read(dir.path());
+        assert_entries_equal(&orig_contents, &new_contents);
+
+        let leftover_tmp: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("applesauce_tmp")
+            })
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "unexpected leftover temp dirs: {leftover_tmp:?}"
+        );
+    }
+
+    #[test]
+    fn sparse_file_not_inflated() {
+        let dir = TempDir::new().unwrap();
+        let sparse = dir.path().join("sparse.bin");
+        let f = File::create(&sparse).unwrap();
+        f.set_len(1024 * 1024).unwrap();
+        drop(f);
+
+        let mut fc = FileCompressor::new();
+        let stats =
+            fc.recursive_compress([dir.path()], Kind::default(), 0.95, 2, &NoProgress, false);
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!info::get(&sparse).unwrap().is_compressed);
+    }
+
+    #[test]
+    fn compress_skips_apfs_clones() {
+        let dir = TempDir::new().unwrap();
+        let orig = dir.path().join("orig.bin");
+        let cloned = dir.path().join("cloned.bin");
+        fs::write(&orig, vec![0x42u8; 64 * 1024]).unwrap();
+
+        let status = std::process::Command::new("cp")
+            .args(["-c"])
+            .arg(&orig)
+            .arg(&cloned)
+            .status()
+            .unwrap();
+        if !status.success() {
+            eprintln!("cp -c not supported on this filesystem, skipping clone test");
+            return;
+        }
+
+        let refcnt = info::clone_refcnt(&orig).unwrap();
+        assert!(
+            matches!(refcnt, Some(n) if n > 1),
+            "expected APFS clone_refcnt > 1, got {refcnt:?}"
+        );
+        let progress = MockProgress {
+            skip_reasons: Mutex::new(HashMap::new()),
+        };
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress([dir.path()], Kind::default(), 1.0, 2, &progress, false);
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let skip_reasons = progress.skip_reasons.into_inner().unwrap();
+        assert_eq!(skip_reasons.len(), 2);
+        assert!(matches!(skip_reasons[&orig], SkipReason::ApfsClone));
+        assert!(matches!(skip_reasons[&cloned], SkipReason::ApfsClone));
+        assert!(!info::get(&orig).unwrap().is_compressed);
+        assert!(!info::get(&cloned).unwrap().is_compressed);
+    }
+
+    #[test]
+    fn early_bailout_large_incompressible() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("random.bin");
+        // Deterministic xorshift64 pseudo-random data (incompressible).
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut data = vec![0u8; 2 * 1024 * 1024];
+        for chunk in data.as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *chunk = state.to_le_bytes();
+        }
+        fs::write(&file, &data).unwrap();
+
+        let mut fc = FileCompressor::with_threads(2);
+        let stats =
+            fc.recursive_compress([dir.path()], Kind::default(), 0.95, 2, &NoProgress, false);
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!info::get(&file).unwrap().is_compressed);
+    }
+
+    #[test]
+    fn with_threads_single_worker() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sample.bin");
+        fs::write(&file, vec![0xabu8; 192 * 1024]).unwrap();
+        let orig_contents = recursive_read(dir.path());
+
+        let mut fc = FileCompressor::with_threads(1);
+        let c_stats =
+            fc.recursive_compress([dir.path()], Kind::default(), 1.0, 2, &NoProgress, true);
+        assert_eq!(c_stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(info::get(&file).unwrap().is_compressed);
+
+        let d_stats = fc.recursive_decompress([dir.path()], false, &NoProgress, true);
+        assert_eq!(d_stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!info::get(&file).unwrap().is_compressed);
+
+        let new_contents = recursive_read(dir.path());
+        assert_entries_equal(&orig_contents, &new_contents);
+    }
+
+    #[test]
+    fn glob_matches_exclude_patterns() {
+        let patterns = vec![
+            "*.log".to_owned(),
+            "node_modules".to_owned(),
+            "foo/bar/*.txt".to_owned(),
+            "**/cache/*".to_owned(),
+        ];
+        assert!(matches_exclude(&patterns, Path::new("/tmp/a/b/debug.log")));
+        assert!(matches_exclude(&patterns, Path::new("/tmp/node_modules")));
+        assert!(matches_exclude(
+            &patterns,
+            Path::new("/tmp/proj/foo/bar/notes.txt")
+        ));
+        assert!(matches_exclude(
+            &patterns,
+            Path::new("/tmp/proj/sub/cache/item.bin")
+        ));
+        assert!(!matches_exclude(&patterns, Path::new("/tmp/a/b/debug.txt")));
+        assert!(!matches_exclude(
+            &patterns,
+            Path::new("/tmp/proj/foo/baz/notes.txt")
+        ));
+        assert!(!matches_exclude(
+            &patterns,
+            Path::new("/tmp/proj/foo/bar/sub/notes.txt")
+        ));
+    }
+
+    #[test]
+    fn dry_run_does_not_modify_files() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("sample.bin");
+        fs::write(&file, vec![0x11u8; 128 * 1024]).unwrap();
+
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress_with_options(
+            [dir.path()],
+            Kind::default(),
+            1.0,
+            2,
+            &NoProgress,
+            false,
+            ScanOptions {
+                dry_run: true,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            stats
+                .compressed_file_count_final
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(!info::get(&file).unwrap().is_compressed);
+        let leftover_tmp: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("applesauce_tmp")
+            })
+            .collect();
+        assert!(leftover_tmp.is_empty());
+    }
+
+    #[test]
+    fn filters_min_size_exclude_and_hidden() {
+        let dir = TempDir::new().unwrap();
+        let hidden_dir = dir.path().join(".hidden");
+        fs::create_dir(&hidden_dir).unwrap();
+        let secret = hidden_dir.join("secret.bin");
+        fs::write(&secret, vec![0u8; 64 * 1024]).unwrap();
+
+        let tiny = dir.path().join("tiny.bin");
+        fs::write(&tiny, vec![0u8; 512]).unwrap();
+
+        let excluded_file = dir.path().join("app.log");
+        fs::write(&excluded_file, vec![0u8; 64 * 1024]).unwrap();
+
+        let ignored_dir = dir.path().join("ignored");
+        fs::create_dir(&ignored_dir).unwrap();
+        let ignored_file = ignored_dir.join("data.bin");
+        fs::write(&ignored_file, vec![0u8; 64 * 1024]).unwrap();
+
+        let normal = dir.path().join("normal.bin");
+        fs::write(&normal, vec![0u8; 64 * 1024]).unwrap();
+
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress_with_options(
+            [dir.path()],
+            Kind::default(),
+            1.0,
+            2,
+            &NoProgress,
+            false,
+            ScanOptions {
+                include_hidden: false,
+                min_size: Some(4096),
+                exclude: vec!["*.log".to_owned(), "ignored".to_owned()],
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(info::get(&normal).unwrap().is_compressed);
+        assert!(!info::get(&secret).unwrap().is_compressed);
+        assert!(!info::get(&tiny).unwrap().is_compressed);
+        assert!(!info::get(&excluded_file).unwrap().is_compressed);
+        assert!(!info::get(&ignored_file).unwrap().is_compressed);
+
+        // Now include hidden files
+        let stats = fc.recursive_compress_with_options(
+            [dir.path()],
+            Kind::default(),
+            1.0,
+            2,
+            &NoProgress,
+            false,
+            ScanOptions {
+                include_hidden: true,
+                min_size: Some(4096),
+                exclude: vec!["*.log".to_owned(), "ignored".to_owned()],
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(info::get(&secret).unwrap().is_compressed);
+    }
+
+    #[cfg(all(feature = "zlib", feature = "lzfse"))]
+    #[test]
+    fn force_recompress_changes_algorithm() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("recompress.bin");
+        fs::write(&file, vec![0x33u8; 128 * 1024]).unwrap();
+        let orig_contents = recursive_read(dir.path());
+
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress([dir.path()], Kind::Zlib, 1.0, 2, &NoProgress, true);
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let first_info = info::get(&file).unwrap();
+        assert!(first_info.is_compressed);
+        let (first_kind, _) = first_info
+            .decmpfs_info
+            .unwrap()
+            .unwrap()
+            .compression_type
+            .compression_storage()
+            .unwrap();
+        assert_eq!(first_kind, Kind::Zlib);
+
+        let stats = fc.recursive_compress_with_options(
+            [dir.path()],
+            Kind::Lzfse,
+            1.0,
+            5,
+            &NoProgress,
+            true,
+            ScanOptions {
+                force: true,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let second_info = info::get(&file).unwrap();
+        assert!(second_info.is_compressed);
+        let (second_kind, _) = second_info
+            .decmpfs_info
+            .unwrap()
+            .unwrap()
+            .compression_type
+            .compression_storage()
+            .unwrap();
+        assert_eq!(second_kind, Kind::Lzfse);
+
+        let new_contents = recursive_read(dir.path());
+        assert_entries_equal(&orig_contents, &new_contents);
     }
 }

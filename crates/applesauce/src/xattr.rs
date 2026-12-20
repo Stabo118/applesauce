@@ -1,6 +1,5 @@
 use libc::ssize_t;
 use memchr::memchr;
-use std::cmp::Ordering;
 use std::ffi::{c_int, CStr, CString};
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
@@ -194,6 +193,23 @@ pub fn set<F: XattrSource + ?Sized>(
     }
 }
 
+pub fn remove<F: XattrSource + ?Sized>(f: &F, xattr_name: &CStr) -> io::Result<()> {
+    // SAFETY:
+    // f is valid
+    // xattr name is valid and null terminated
+    let rc = unsafe { f.remove_xattr(xattr_name) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let last_error = io::Error::last_os_error();
+        if last_error.raw_os_error() == Some(libc::ENOATTR) {
+            Ok(())
+        } else {
+            Err(last_error)
+        }
+    }
+}
+
 pub fn read<F: XattrSource + ?Sized>(f: &F, xattr_name: &CStr) -> io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
 
@@ -219,16 +235,8 @@ pub fn read<F: XattrSource + ?Sized>(f: &F, xattr_name: &CStr) -> io::Result<Opt
             };
         }
         let new_len = rc as usize;
-        match len.cmp(&new_len) {
-            Ordering::Less => {
-                buf.truncate(new_len);
-                break;
-            }
-            Ordering::Equal => break,
-            Ordering::Greater => {
-                buf.resize(new_len, 0);
-            }
-        }
+        buf.truncate(new_len);
+        break;
     }
     Ok(Some(buf))
 }

@@ -3,18 +3,15 @@ use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 pub struct Zlib {
-    compressor_level: u32,
-    compressor: libdeflater::Compressor,
-    decompressor: libdeflater::Decompressor,
+    compressor: Option<(u32, libdeflater::Compressor)>,
+    decompressor: Option<libdeflater::Decompressor>,
 }
 
 impl Zlib {
     pub fn new() -> Self {
-        let lvl = libdeflater::CompressionLvl::new(12).unwrap();
         Self {
-            compressor_level: 12,
-            compressor: libdeflater::Compressor::new(lvl),
-            decompressor: libdeflater::Decompressor::new(),
+            compressor: None,
+            decompressor: None,
         }
     }
 }
@@ -31,13 +28,21 @@ impl super::CompressorImpl for Zlib {
     fn compress(&mut self, dst: &mut [u8], src: &[u8], level: u32) -> io::Result<usize> {
         assert!(dst.len() > src.len());
 
-        if self.compressor_level != level {
-            self.compressor_level = level;
-            self.compressor =
-                libdeflater::Compressor::new(libdeflater::CompressionLvl::new(level as _).unwrap());
-        }
+        let compressor = match &mut self.compressor {
+            Some((cur_level, compressor)) if *cur_level == level => compressor,
+            slot => {
+                let lvl = libdeflater::CompressionLvl::new(level as _).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid zlib compression level: {level}"),
+                    )
+                })?;
+                let (_, compressor) = slot.insert((level, libdeflater::Compressor::new(lvl)));
+                compressor
+            }
+        };
 
-        let len = match self.compressor.zlib_compress(src, &mut dst[..src.len()]) {
+        let len = match compressor.zlib_compress(src, &mut dst[..src.len()]) {
             Ok(len) => len,
             Err(libdeflater::CompressionError::InsufficientSpace) => {
                 tracing::trace!("writing uncompressed data");
@@ -62,6 +67,7 @@ impl super::CompressorImpl for Zlib {
             return Ok(src.len());
         }
         self.decompressor
+            .get_or_insert_with(libdeflater::Decompressor::new)
             .zlib_decompress(src, dst)
             .map_err(io::Error::other)
     }

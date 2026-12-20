@@ -1,3 +1,4 @@
+use crate::buf_pool::{BufferPool, PooledBuf};
 use crate::seq_queue::Slot;
 use crate::threads::{compressing, writer, BgWork, Context, Mode, WorkHandler};
 use crate::{rfork_storage, seq_queue, try_read_all};
@@ -14,6 +15,7 @@ pub(super) struct WorkItem {
 pub(super) struct Work {
     pub compressor: compressing::Sender,
     pub writer: writer::Sender,
+    pub buf_pool: BufferPool,
 }
 
 impl BgWork for Work {
@@ -22,7 +24,11 @@ impl BgWork for Work {
     const NAME: &'static str = "reader";
 
     fn make_handler(&self) -> Self::Handler {
-        Handler::new(self.compressor.clone(), self.writer.clone())
+        Handler::new(
+            self.compressor.clone(),
+            self.writer.clone(),
+            self.buf_pool.clone(),
+        )
     }
 
     fn queue_capacity(&self) -> usize {
@@ -34,11 +40,16 @@ impl BgWork for Work {
 pub(super) struct Handler {
     compressor: compressing::Sender,
     writer: writer::Sender,
+    buf_pool: BufferPool,
 }
 
 impl Handler {
-    fn new(compressor: compressing::Sender, writer: writer::Sender) -> Self {
-        Self { compressor, writer }
+    fn new(compressor: compressing::Sender, writer: writer::Sender, buf_pool: BufferPool) -> Self {
+        Self {
+            compressor,
+            writer,
+            buf_pool,
+        }
     }
 
     fn read_file_into(
@@ -51,7 +62,7 @@ impl Handler {
         match context.operation.mode {
             Mode::Compress { kind, .. } => {
                 let compressor = self.compressor.clone();
-                self.with_file_chunks(file, expected_len, tx, |slot, data| {
+                self.with_file_chunks(context, file, expected_len, tx, |slot, data| {
                     let _enter = tracing::debug_span!("waiting to send to compressor").entered();
                     compressor
                         .send(compressing::WorkItem {
@@ -65,8 +76,13 @@ impl Handler {
                 })?;
             }
             Mode::DecompressManually => {
+                let context = Arc::clone(context);
+                let buf_pool = self.buf_pool.clone();
                 rfork_storage::with_compressed_blocks(file, |kind| {
                     move |data| {
+                        if context.operation.is_cancelled() {
+                            return Err(io::Error::other("cancelled"));
+                        }
                         // TODO: This waits for a slot after we have already read.
                         // TODO: This should be able to exit early, without an error
                         let slot = tx
@@ -74,10 +90,13 @@ impl Handler {
                             .ok_or_else(|| io::Error::other("error must have occurred writing"))?;
                         let _enter =
                             tracing::debug_span!("waiting to send to compressor").entered();
+                        let mut buf = buf_pool.acquire();
+                        buf.resize(data.len(), 0);
+                        buf.copy_from_slice(data);
                         self.compressor
                             .send(compressing::WorkItem {
-                                context: Arc::clone(context),
-                                data: data.to_vec(),
+                                context: Arc::clone(&context),
+                                data: buf,
                                 slot,
                                 kind,
                             })
@@ -87,7 +106,7 @@ impl Handler {
                 })?;
             }
             Mode::DecompressByReading => {
-                self.with_file_chunks(file, expected_len, tx, |slot, data| {
+                self.with_file_chunks(context, file, expected_len, tx, |slot, data| {
                     let orig_size = data.len() as u64;
                     let res = slot.finish(writer::Chunk {
                         block: data,
@@ -108,14 +127,18 @@ impl Handler {
     // return true if reading succeeded, false if the writer closed the channel
     fn with_file_chunks(
         &mut self,
+        context: &Context,
         file: &File,
         expected_len: u64,
         tx: &seq_queue::Sender<writer::Chunk, io::Error>,
-        mut f: impl FnMut(Slot<writer::Chunk, io::Error>, Vec<u8>) -> io::Result<()>,
+        mut f: impl FnMut(Slot<writer::Chunk, io::Error>, PooledBuf) -> io::Result<()>,
     ) -> io::Result<bool> {
         let mut total_read = 0;
         let block_span = tracing::debug_span!("reading blocks");
         loop {
+            if context.operation.is_cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
             let _enter = block_span.enter();
 
             // make sure we don't reserve a slot if we won't be sending a chunk
@@ -135,27 +158,18 @@ impl Handler {
                 }
             };
 
-            #[allow(clippy::uninit_vec)]
-            // SAFETY: we just allocated this with capacity, and we will truncate it before
-            //         allowing it to escape. This is not technically safe, but there's no
-            //         io api that lets us use an uninit buffer yet. However, file is a
-            //         std::io::File, which won't do wonky things in read, and won't lie about
-            //         the return value.
-            let buf = unsafe {
-                let mut buf = Vec::with_capacity(BLOCK_SIZE);
-                buf.set_len(BLOCK_SIZE);
+            let mut buf = self.buf_pool.acquire();
+            buf.resize(BLOCK_SIZE, 0);
 
-                let n = try_read_all(file, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total_read += u64::try_from(n).unwrap();
-                if total_read > expected_len {
-                    return Err(io::Error::other("file size changed while reading"));
-                }
-                buf.truncate(n);
-                buf
-            };
+            let n = try_read_all(file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_read += u64::try_from(n).unwrap();
+            if total_read > expected_len {
+                return Err(io::Error::other("file size changed while reading"));
+            }
+            buf.truncate(n);
 
             f(slot, buf)?;
         }
@@ -170,10 +184,14 @@ impl Handler {
 impl WorkHandler<WorkItem> for Handler {
     fn handle_item(&mut self, item: WorkItem) {
         let WorkItem { context } = item;
+        if context.operation.is_cancelled() {
+            return;
+        }
         let _guard = tracing::info_span!("reading file", path=%context.path.display()).entered();
         let file = match File::open(&context.path) {
             Ok(file) => file,
             Err(e) => {
+                context.operation.record_error();
                 context
                     .progress
                     .error(&format!("Error opening {}: {}", context.path.display(), e));
@@ -204,9 +222,7 @@ impl WorkHandler<WorkItem> for Handler {
         // ensure the file is dropped before tx is finished
         drop(file);
         if let Err(e) = &result {
-            context
-                .progress
-                .error(&format!("Error reading {}: {}", context.path.display(), e));
+            tracing::debug!("Error reading {}: {}", context.path.display(), e);
         }
         tx.finish(result);
     }

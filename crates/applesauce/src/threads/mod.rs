@@ -1,13 +1,14 @@
+use crate::buf_pool::BufferPool;
 use crate::info::{FileCompressionState, FileInfo, IncompressibleReason};
 use crate::progress::{self, Progress, SkipReason};
 use crate::volumes::Volumes;
-use crate::{info, scan, times, Stats};
+use crate::{info, scan, times, ScanOptions, Stats};
 use applesauce_core::compressor;
 use std::fs::Metadata;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::{fmt, mem};
@@ -30,7 +31,11 @@ impl ThreadJoiner {
 impl Drop for ThreadJoiner {
     fn drop(&mut self) {
         for handle in self.threads.drain(..) {
-            handle.join().unwrap();
+            if let Err(e) = handle.join() {
+                if !thread::panicking() {
+                    std::panic::resume_unwind(e);
+                }
+            }
         }
     }
 }
@@ -48,6 +53,8 @@ pub struct OperationContext {
     finished_stats: crossbeam_channel::Sender<Stats>,
     volumes: Volumes,
     verify: bool,
+    cancel: Arc<AtomicBool>,
+    options: ScanOptions,
 }
 
 impl OperationContext {
@@ -56,6 +63,8 @@ impl OperationContext {
         finished_stats: crossbeam_channel::Sender<Stats>,
         volumes: Volumes,
         verify: bool,
+        cancel: Arc<AtomicBool>,
+        options: ScanOptions,
     ) -> Self {
         Self {
             mode,
@@ -63,11 +72,25 @@ impl OperationContext {
             finished_stats,
             volumes,
             verify,
+            cancel,
+            options,
         }
     }
 
     pub fn is_temp_dir(&self, path: &Path) -> bool {
         self.volumes.is_temp_dir(path)
+    }
+
+    pub(crate) fn options(&self) -> &ScanOptions {
+        &self.options
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_error(&self) {
+        self.stats.add_error();
     }
 }
 
@@ -97,22 +120,34 @@ impl Context {
         let Ok(metadata) = self.path.symlink_metadata() else {
             return;
         };
-        let already_reported = self
-            .stats_reported
-            .swap(true, std::sync::atomic::Ordering::Relaxed);
+        let already_reported = self.stats_reported.swap(true, Ordering::Relaxed);
         assert!(!already_reported, "stats already reported");
 
         let file_info = info::get_file_info(&self.path, &metadata, &self.operation.volumes);
         self.operation.stats.add_end_file(&metadata, &file_info);
     }
+
+    pub fn report_simulated_stats(&self, on_disk_size: u64, is_compressed: bool) {
+        let already_reported = self.stats_reported.swap(true, Ordering::Relaxed);
+        assert!(!already_reported, "stats already reported");
+
+        let file_info = FileInfo {
+            on_disk_size,
+            compression_state: if is_compressed {
+                FileCompressionState::Compressed
+            } else {
+                FileCompressionState::Compressible
+            },
+        };
+        self.operation
+            .stats
+            .add_end_file(&self.orig_metadata, &file_info);
+    }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if self
-            .stats_reported
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.stats_reported.load(Ordering::Relaxed) {
             return;
         }
         self.operation
@@ -141,17 +176,30 @@ impl Mode {
 impl BackgroundThreads {
     #[must_use]
     pub fn new() -> Self {
-        let compressor_threads = thread::available_parallelism()
+        let jobs = thread::available_parallelism()
             .map(NonZeroUsize::get)
             .unwrap_or(1);
+        Self::with_threads(jobs)
+    }
 
-        let compressor = BgWorker::new(compressor_threads, &compressing::Work);
-        let writer = BgWorker::new(16, &writer::Work);
+    #[must_use]
+    pub fn with_threads(jobs: usize) -> Self {
+        let jobs = jobs.max(1);
+        let buf_pool = BufferPool::new(jobs * 4 + 32, applesauce_core::BLOCK_SIZE + 1024);
+
+        let compressor = BgWorker::new(
+            jobs,
+            &compressing::Work {
+                buf_pool: buf_pool.clone(),
+            },
+        );
+        let writer = BgWorker::new((jobs * 2).clamp(1, 16), &writer::Work);
         let reader = BgWorker::new(
-            8,
+            jobs.clamp(1, 8),
             &reader::Work {
                 compressor: compressor.chan().clone(),
                 writer: writer.chan().clone(),
+                buf_pool,
             },
         );
         Self {
@@ -167,56 +215,100 @@ impl BackgroundThreads {
         paths: impl IntoIterator<Item = &'a Path>,
         progress: &P,
         verify: bool,
+        cancel: Arc<AtomicBool>,
+        options: ScanOptions,
     ) -> Stats
     where
         P: Progress + Send + Sync,
         P::Task: Send + Sync + 'static,
     {
         let (finished_stats, finished_stats_rx) = crossbeam_channel::bounded(1);
-        let volumes = Volumes::new();
+        let volumes = if options.dry_run {
+            Volumes::new_dry_run()
+        } else {
+            Volumes::new()
+        };
         let mut walker = scan::Walker::new(progress);
+        let mut root_errors = 0u64;
         for path in paths {
-            let Ok(metadata) = path.metadata() else {
-                continue;
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let metadata = match path.metadata() {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    progress.error(path, &format!("error accessing path: {e}"));
+                    root_errors += 1;
+                    continue;
+                }
             };
-            if let Err(e) = volumes.add_root_dir(path, &metadata) {
-                warn!(
-                    "failed to find a temp directory for {}: {e}",
-                    path.display()
-                );
+            if !options.dry_run {
+                if let Err(e) = volumes.add_root_dir(path, &metadata) {
+                    warn!(
+                        "failed to find a temp directory for {}: {e}",
+                        path.display()
+                    );
+                }
             }
             walker.add_path(path);
         }
-        let operation = Arc::new(OperationContext::new(mode, finished_stats, volumes, verify));
+        let operation = Arc::new(OperationContext::new(
+            mode,
+            finished_stats,
+            volumes,
+            verify,
+            cancel,
+            options,
+        ));
+        if root_errors > 0 {
+            operation
+                .stats
+                .errors
+                .fetch_add(root_errors, Ordering::Relaxed);
+        }
         let stats = &operation.stats;
         let chan = self.reader.chan();
 
-        walker.run(&operation, |file_type, path, dir_reset| {
+        walker.run(&operation, |metadata, path, dir_reset| {
+            if operation.is_cancelled() {
+                return;
+            }
             // We really only want to deal with files, not symlinks to files, or fifos, etc.
             #[allow(clippy::filetype_is_file)]
-            if !file_type.is_file() {
+            if !metadata.file_type().is_file() {
                 progress.file_skipped(&path, SkipReason::NotFile);
                 return;
             }
-            let metadata = match path.symlink_metadata() {
-                Ok(metadata) => metadata,
-                Err(e) => {
-                    progress.file_skipped(&path, SkipReason::ReadError(e));
+            if crate::matches_exclude(&operation.options.exclude, &path) {
+                progress.file_skipped(&path, SkipReason::Excluded);
+                return;
+            }
+            if let Some(min_size) = operation.options.min_size {
+                if metadata.len() < min_size {
+                    progress.file_skipped(&path, SkipReason::TooSmall(metadata.len()));
                     return;
                 }
-            };
+            }
             let link_count = metadata.nlink();
             if link_count > 1 {
                 // We don't want to break the hard link, so we skip it.
                 progress.file_skipped(&path, SkipReason::HardLink);
                 return;
             }
+            if mode.is_compressing() {
+                if let Ok(Some(refcnt)) = info::clone_refcnt(&path) {
+                    if refcnt > 1 {
+                        progress.file_skipped(&path, SkipReason::ApfsClone);
+                        return;
+                    }
+                }
+            }
             let mut file_info = info::get_file_info(&path, &metadata, &operation.volumes);
             stats.add_start_file(&metadata, &file_info);
 
             let skip_reason: Option<SkipReason> = match &mut file_info.compression_state {
                 FileCompressionState::Compressed => {
-                    if mode.is_compressing() {
+                    if mode.is_compressing() && !operation.options.force {
                         Some(SkipReason::AlreadyCompressed)
                     } else {
                         None

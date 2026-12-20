@@ -14,6 +14,9 @@ pub enum SkipReason {
     HasRequiredXattr,
     FsNotSupported,
     HardLink,
+    ApfsClone,
+    TooSmall(u64),
+    Excluded,
 }
 
 impl From<IncompressibleReason> for SkipReason {
@@ -85,6 +88,9 @@ impl fmt::Display for SkipReason {
             SkipReason::FsNotSupported => write!(f, "Filesystem does not support compression"),
             SkipReason::EmptyFile => write!(f, "Empty file"),
             SkipReason::HardLink => write!(f, "Other hard links exist to file"),
+            SkipReason::ApfsClone => write!(f, "APFS clone (shares blocks with other files)"),
+            SkipReason::TooSmall(size) => write!(f, "File too small: {size} bytes"),
+            SkipReason::Excluded => write!(f, "Excluded by pattern"),
         }
     }
 }

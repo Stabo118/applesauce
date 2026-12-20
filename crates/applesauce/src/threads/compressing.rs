@@ -1,3 +1,4 @@
+use crate::buf_pool::{BufferPool, PooledBuf};
 use crate::seq_queue;
 use crate::threads::{writer, BgWork, Context, Mode, WorkHandler};
 use applesauce_core::compressor::{self, Compressor};
@@ -9,12 +10,14 @@ pub(super) type Sender = crossbeam_channel::Sender<WorkItem>;
 
 pub(super) struct WorkItem {
     pub context: Arc<Context>,
-    pub data: Vec<u8>,
+    pub data: PooledBuf,
     pub kind: compressor::Kind,
     pub slot: seq_queue::Slot<writer::Chunk, io::Error>,
 }
 
-pub(super) struct Work;
+pub(super) struct Work {
+    pub buf_pool: BufferPool,
+}
 
 impl BgWork for Work {
     type Item = WorkItem;
@@ -24,7 +27,7 @@ impl BgWork for Work {
     fn make_handler(&self) -> Self::Handler {
         Handler {
             compressors: (0..3).map(|_| None).collect(),
-            buf: vec![0; BLOCK_SIZE + 1024],
+            buf_pool: self.buf_pool.clone(),
         }
     }
 
@@ -35,7 +38,7 @@ impl BgWork for Work {
 
 pub(super) struct Handler {
     compressors: Vec<Option<Compressor>>,
-    buf: Vec<u8>,
+    buf_pool: BufferPool,
 }
 
 impl WorkHandler<WorkItem> for Handler {
@@ -43,15 +46,27 @@ impl WorkHandler<WorkItem> for Handler {
         let _entered =
             tracing::debug_span!("compressing block", path=%item.context.path.display()).entered();
 
-        // TODO: Unwrap?
-        let compressor = self.compressors[item.kind as usize]
-            .get_or_insert_with(|| item.kind.compressor().unwrap());
+        let compressor = match &mut self.compressors[item.kind as usize] {
+            Some(compressor) => compressor,
+            slot @ None => match item.kind.compressor() {
+                Some(compressor) => slot.insert(compressor),
+                None => {
+                    item.slot.error(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("compression kind {} is not supported", item.kind),
+                    ));
+                    return;
+                }
+            },
+        };
+        let mut out = self.buf_pool.acquire();
+        out.resize(BLOCK_SIZE + 1024, 0);
         let size = match item.context.operation.mode {
             Mode::Compress { kind, level, .. } => {
                 debug_assert_eq!(kind, item.kind);
-                compressor.compress(&mut self.buf, &item.data, level)
+                compressor.compress(&mut out, &item.data, level)
             }
-            Mode::DecompressManually => compressor.decompress(&mut self.buf, &item.data),
+            Mode::DecompressManually => compressor.decompress(&mut out, &item.data),
             Mode::DecompressByReading => {
                 panic!("decompressing by reading should not be using the compressor thread")
             }
@@ -65,9 +80,13 @@ impl WorkHandler<WorkItem> for Handler {
         };
         debug_assert!(size != 0);
 
+        out.truncate(size);
+        let orig_size = item.data.len().try_into().unwrap();
+        drop(item.data);
+
         let chunk = writer::Chunk {
-            block: self.buf[..size].to_vec(),
-            orig_size: item.data.len().try_into().unwrap(),
+            block: out,
+            orig_size,
         };
         if item.slot.finish(chunk).is_err() {
             // This should only be because of a failure already reported by the writer

@@ -146,13 +146,16 @@ impl Progress for ProgressBars {
             SkipReason::NotFile
             | SkipReason::AlreadyCompressed
             | SkipReason::NotCompressed
-            | SkipReason::EmptyFile => Verbosity::Verbose,
+            | SkipReason::EmptyFile
+            | SkipReason::TooSmall(_)
+            | SkipReason::Excluded => Verbosity::Verbose,
             SkipReason::TooLarge(_)
             | SkipReason::ReadError(_)
             | SkipReason::ZfsFilesystem
             | SkipReason::HasRequiredXattr
             | SkipReason::FsNotSupported
-            | SkipReason::HardLink => Verbosity::Normal,
+            | SkipReason::HardLink
+            | SkipReason::ApfsClone => Verbosity::Normal,
         };
         if self.verbosity >= required_verbosity {
             self.total_bar

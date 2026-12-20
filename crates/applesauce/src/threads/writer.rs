@@ -1,3 +1,5 @@
+use crate::buf_pool::PooledBuf;
+use crate::info::FileCompressionState;
 use crate::threads::{BgWork, Context, Mode, WorkHandler};
 use crate::{seq_queue, set_flags, times, xattr};
 use applesauce_core::compressor::Kind;
@@ -7,14 +9,50 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Arc;
-use std::{cmp, io, ptr};
+use std::{cmp, fmt, io, ptr};
 use tempfile::NamedTempFile;
+
+#[derive(Debug)]
+enum WriteError {
+    NotCompressibleEnough,
+    Cancelled,
+    Io(io::Error),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCompressibleEnough => write!(f, "not compressible enough"),
+            Self::Cancelled => write!(f, "cancelled"),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl From<io::Error> for WriteError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<decmpfs::DecodeError> for WriteError {
+    fn from(err: decmpfs::DecodeError) -> Self {
+        Self::Io(err.into())
+    }
+}
+
+impl From<tempfile::PersistError> for WriteError {
+    fn from(err: tempfile::PersistError) -> Self {
+        Self::Io(err.error)
+    }
+}
 
 pub(super) type Sender = crossbeam_channel::Sender<WorkItem>;
 
 pub(super) struct Chunk {
-    pub block: Vec<u8>,
+    pub block: PooledBuf,
     pub orig_size: u64,
 }
 
@@ -55,9 +93,9 @@ impl Handler {
     fn write_blocks(
         &mut self,
         context: &Context,
-        writer: &mut applesauce_core::writer::Writer<impl applesauce_core::writer::Open>,
         chunks: seq_queue::Receiver<Chunk, io::Error>,
-    ) -> io::Result<()> {
+        mut on_block: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<u64, WriteError> {
         let block_span = tracing::debug_span!("write block");
 
         let mut total_compressed_size = 0;
@@ -68,13 +106,46 @@ impl Handler {
             } => minimum_compression_ratio,
             _ => unreachable!("write_blocks called in non-compress mode"),
         };
-        let max_compressed_size =
-            (context.orig_metadata.len() as f64 * minimum_compression_ratio) as u64;
+        const EARLY_CHECK_MIN_FILE_SIZE: u64 = 1024 * 1024;
+        const EARLY_CHECK_SAMPLE_BYTES: u64 = 512 * 1024;
 
-        chunks.try_for_each(|chunk| {
+        let is_recompress = context.operation.options.force
+            && matches!(
+                context.orig_compression_info.compression_state,
+                FileCompressionState::Compressed
+            );
+        let baseline_size = if is_recompress {
+            context.orig_metadata.len()
+        } else {
+            cmp::min(
+                context.orig_metadata.len(),
+                context.orig_compression_info.on_disk_size,
+            )
+        };
+        let max_compressed_size = (baseline_size as f64 * minimum_compression_ratio) as u64;
+
+        let mut total_uncompressed_size = 0u64;
+        let mut not_compressible_enough = false;
+        let res = chunks.try_for_each(|chunk| {
+            if context.operation.is_cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
             total_compressed_size += u64::try_from(chunk.block.len()).unwrap();
+            total_uncompressed_size += chunk.orig_size;
+            if minimum_compression_ratio < 1.0
+                && baseline_size >= EARLY_CHECK_MIN_FILE_SIZE
+                && total_uncompressed_size >= EARLY_CHECK_SAMPLE_BYTES
+                && total_compressed_size >= total_uncompressed_size
+            {
+                context.progress.not_compressible_enough(&context.path);
+                not_compressible_enough = true;
+                return Err(io::Error::other(
+                    "early bailout: sample data did not compress",
+                ));
+            }
             if total_compressed_size > max_compressed_size {
                 context.progress.not_compressible_enough(&context.path);
+                not_compressible_enough = true;
                 return Err(io::Error::other(format!(
                     "did not compress to at least {}% of original size",
                     minimum_compression_ratio * 100.0
@@ -84,29 +155,58 @@ impl Handler {
             let Chunk { block, orig_size } = chunk;
             let _enter = block_span.enter();
 
-            writer.add_block(&block)?;
+            on_block(&block)?;
             context.progress.increment(orig_size);
             Ok(())
-        })?;
-        Ok(())
+        });
+        match res {
+            Ok(()) => Ok(total_compressed_size),
+            Err(_) if context.operation.is_cancelled() => Err(WriteError::Cancelled),
+            Err(_) if not_compressible_enough => Err(WriteError::NotCompressibleEnough),
+            Err(e) => Err(WriteError::Io(e)),
+        }
     }
 
     fn write_compressed_file(
         &mut self,
         mut item: WorkItem,
         compressor_kind: Kind,
-    ) -> io::Result<()> {
+    ) -> Result<(), WriteError> {
+        if item.context.operation.is_cancelled() {
+            return Err(WriteError::Cancelled);
+        }
+        if item.context.operation.options.dry_run {
+            let total_compressed_size =
+                self.write_blocks(&item.context, item.blocks, |_| Ok(()))?;
+            let est_on_disk = if total_compressed_size <= decmpfs::MAX_XATTR_DATA_SIZE as u64 {
+                0
+            } else {
+                applesauce_core::round_to_block_size(
+                    total_compressed_size,
+                    item.context.orig_metadata.st_blksize(),
+                )
+            };
+            item.context.report_simulated_stats(est_on_disk, true);
+            return Ok(());
+        }
         let uncompressed_file_size = item.context.orig_metadata.len();
 
         let mut tmp_file = tmp_file_for(&item)?;
         copy_xattrs(&item.file, tmp_file.as_file())?;
+        if matches!(
+            item.context.orig_compression_info.compression_state,
+            FileCompressionState::Compressed
+        ) {
+            xattr::remove(tmp_file.as_file(), decmpfs::XATTR_NAME)?;
+            xattr::remove(tmp_file.as_file(), resource_fork::XATTR_NAME)?;
+        }
 
         let mut writer =
             applesauce_core::writer::Writer::new(compressor_kind, uncompressed_file_size, || {
                 BufWriter::new(ResourceFork::new(tmp_file.as_file()))
             })?;
 
-        self.write_blocks(&item.context, &mut writer, item.blocks)?;
+        self.write_blocks(&item.context, item.blocks, |block| writer.add_block(block))?;
 
         self.decomp_xattr_val_buf.clear();
         writer.finish_decmpfs_data(&mut self.decomp_xattr_val_buf)?;
@@ -127,23 +227,14 @@ impl Handler {
         )?;
 
         if item.context.operation.verify {
-            let _entered = tracing::info_span!("verify").entered();
-
-            let orig_file = Arc::get_mut(&mut item.file)
-                .expect("Reader should drop file before finishing writing blocks, writer should have the only reference");
-            let mut orig_file = BufReader::new(orig_file);
-            let mut new_file = BufReader::new(tmp_file.as_file_mut());
-
-            orig_file.rewind()?;
-            new_file.rewind()?;
-
-            ensure_identical_files(orig_file, new_file).map_err(|e| {
-                io::Error::other(format!(
-                    "verification failed: {e}, {} unchanged",
-                    item.context.path.display()
-                ))
-            })?;
+            verify_files(&mut item.file, &mut tmp_file, &item.context.path)?;
         }
+
+        if item.context.operation.is_cancelled() {
+            return Err(WriteError::Cancelled);
+        }
+
+        ensure_unchanged(&item.context.path, &item.context.orig_metadata)?;
 
         let new_file = {
             let _entered = tracing::debug_span!("rename tmp file").entered();
@@ -158,7 +249,33 @@ impl Handler {
         Ok(())
     }
 
-    fn write_uncompressed_file(&mut self, item: WorkItem) -> io::Result<()> {
+    fn write_uncompressed_file(&mut self, mut item: WorkItem) -> Result<(), WriteError> {
+        if item.context.operation.is_cancelled() {
+            return Err(WriteError::Cancelled);
+        }
+        if item.context.operation.options.dry_run {
+            let res = item.blocks.try_for_each(|chunk| {
+                if item.context.operation.is_cancelled() {
+                    return Err(io::Error::other("cancelled"));
+                }
+                item.context.progress.increment(chunk.block.len() as u64);
+                Ok(())
+            });
+            match res {
+                Ok(()) => {
+                    let est_on_disk = applesauce_core::round_to_block_size(
+                        item.context.orig_metadata.len(),
+                        item.context.orig_metadata.st_blksize(),
+                    );
+                    item.context.report_simulated_stats(est_on_disk, false);
+                    return Ok(());
+                }
+                Err(_) if item.context.operation.is_cancelled() => {
+                    return Err(WriteError::Cancelled);
+                }
+                Err(e) => return Err(WriteError::Io(e)),
+            }
+        }
         let mut tmp_file = tmp_file_for(&item)?;
         copy_xattrs(&item.file, tmp_file.as_file())?;
 
@@ -167,7 +284,10 @@ impl Handler {
         let expected_size = decmpfs::Value::from_data(&decmpfs_data)?.uncompressed_size;
         let mut written_size = 0u64;
 
-        item.blocks.try_for_each(|chunk| {
+        let res = item.blocks.try_for_each(|chunk| {
+            if item.context.operation.is_cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
             written_size = written_size
                 .checked_add(chunk.block.len() as u64)
                 .ok_or(io::ErrorKind::InvalidData)?;
@@ -179,13 +299,20 @@ impl Handler {
             // not the "original" (compressed) size
             item.context.progress.increment(chunk.block.len() as u64);
             Ok(())
-        })?;
+        });
+        match res {
+            Ok(()) => {}
+            Err(_) if item.context.operation.is_cancelled() => {
+                return Err(WriteError::Cancelled);
+            }
+            Err(e) => return Err(WriteError::Io(e)),
+        }
 
         if written_size != expected_size {
-            return Err(io::Error::new(
+            return Err(WriteError::Io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "decompressed size does not match decmpfs metadata",
-            ));
+            )));
         }
 
         copy_metadata(&item.file, tmp_file.as_file())?;
@@ -193,6 +320,16 @@ impl Handler {
             tmp_file.as_file(),
             item.context.orig_metadata.st_flags() & !libc::UF_COMPRESSED,
         )?;
+
+        if item.context.operation.verify {
+            verify_files(&mut item.file, &mut tmp_file, &item.context.path)?;
+        }
+
+        if item.context.operation.is_cancelled() {
+            return Err(WriteError::Cancelled);
+        }
+
+        ensure_unchanged(&item.context.path, &item.context.orig_metadata)?;
 
         let new_file = tmp_file.persist(&item.context.path)?;
         if let Some(resetter) = &item.context.parent_resetter {
@@ -210,6 +347,8 @@ impl WorkHandler<WorkItem> for Handler {
         let context = Arc::clone(&item.context);
         let _entered = tracing::info_span!("writing file", path=%context.path.display()).entered();
 
+        let compressing = context.operation.mode.is_compressing();
+        let prefix = if compressing { "" } else { "de" };
         let res = match context.operation.mode {
             Mode::Compress { kind, .. } => self.write_compressed_file(item, kind),
             Mode::DecompressManually | Mode::DecompressByReading => {
@@ -217,13 +356,66 @@ impl WorkHandler<WorkItem> for Handler {
             }
         };
 
-        if res.is_ok() {
-            context.report_new_stats();
-            let compressing = context.operation.mode.is_compressing();
-            let prefix = if compressing { "" } else { "de" };
-            tracing::info!("Successfully {prefix}compressed {}", context.path.display());
+        match res {
+            Ok(()) => {
+                if !context.operation.options.dry_run {
+                    context.report_new_stats();
+                }
+                tracing::info!("Successfully {prefix}compressed {}", context.path.display());
+            }
+            Err(WriteError::NotCompressibleEnough) => {
+                tracing::debug!("{} not compressible enough", context.path.display());
+            }
+            Err(WriteError::Cancelled) => {
+                tracing::debug!("cancelled {}", context.path.display());
+            }
+            Err(WriteError::Io(_)) if context.operation.is_cancelled() => {
+                tracing::debug!("cancelled {}", context.path.display());
+            }
+            Err(WriteError::Io(e)) => {
+                context.operation.record_error();
+                let message = format!("Error {prefix}compressing {}: {e}", context.path.display());
+                tracing::error!("{message}");
+                context.progress.error(&message);
+            }
         }
     }
+}
+
+fn verify_files(orig: &mut Arc<File>, tmp: &mut NamedTempFile, path: &Path) -> io::Result<()> {
+    let _entered = tracing::info_span!("verify").entered();
+
+    let orig_file = Arc::get_mut(orig)
+        .expect("Reader should drop file before finishing writing blocks, writer should have the only reference");
+    let mut orig_file = BufReader::new(orig_file);
+    let mut new_file = BufReader::new(tmp.as_file_mut());
+
+    orig_file.rewind()?;
+    new_file.rewind()?;
+
+    ensure_identical_files(orig_file, new_file).map_err(|e| {
+        io::Error::other(format!(
+            "verification failed: {e}, {} unchanged",
+            path.display()
+        ))
+    })
+}
+
+pub(crate) fn ensure_unchanged(path: &Path, orig: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let current = path.symlink_metadata()?;
+    if current.dev() != orig.dev()
+        || current.ino() != orig.ino()
+        || current.len() != orig.len()
+        || current.mtime() != orig.mtime()
+        || current.mtime_nsec() != orig.mtime_nsec()
+        || current.ctime() != orig.ctime()
+        || current.ctime_nsec() != orig.ctime_nsec()
+    {
+        return Err(io::Error::other("file was modified while processing"));
+    }
+    Ok(())
 }
 
 #[tracing::instrument(level="debug", skip_all, err, fields(path=%item.context.path.display()))]

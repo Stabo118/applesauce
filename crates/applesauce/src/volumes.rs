@@ -24,6 +24,7 @@ enum VolumeInfo {
 pub struct Volumes {
     infos: DashMap<u64, VolumeInfo>,
     tmp_dirs: DashSet<Box<Path>>,
+    dry_run: bool,
 }
 
 impl Default for Volumes {
@@ -90,7 +91,19 @@ impl Volumes {
             }
             infos.insert(dev, vol_info);
         }
-        Self { infos, tmp_dirs }
+        Self {
+            infos,
+            tmp_dirs,
+            dry_run: false,
+        }
+    }
+
+    pub fn new_dry_run() -> Self {
+        Self {
+            infos: DashMap::new(),
+            tmp_dirs: DashSet::new(),
+            dry_run: true,
+        }
     }
 
     fn get_or_insert(
@@ -106,27 +119,31 @@ impl Volumes {
         self.infos
             .entry(device)
             .or_try_insert_with(|| {
-                let tempdir_parent = if metadata.is_dir() {
-                    path
-                } else {
-                    let parent = path
-                        .parent()
-                        .ok_or_else(|| io::Error::other("no parent of file on volume"))?;
-
-                    if parent.metadata()?.dev() != device {
-                        return Err(io::Error::other(
-                            "file on volume has different device than parent",
-                        ));
-                    }
-
-                    parent
-                };
                 let compression_support = vol_with_file_supports_compression(path)?;
                 let volume_info = if compression_support {
-                    let temp_dir = TempDir::with_prefix_in(TEMPDIR_PREFIX, tempdir_parent)?;
-                    self.tmp_dirs.insert(temp_dir.path().into());
-                    VolumeInfo::SupportsCompression {
-                        temp_dir: Some(temp_dir),
+                    if self.dry_run {
+                        VolumeInfo::SupportsCompression { temp_dir: None }
+                    } else {
+                        let tempdir_parent = if metadata.is_dir() {
+                            path
+                        } else {
+                            let parent = path
+                                .parent()
+                                .ok_or_else(|| io::Error::other("no parent of file on volume"))?;
+
+                            if parent.metadata()?.dev() != device {
+                                return Err(io::Error::other(
+                                    "file on volume has different device than parent",
+                                ));
+                            }
+
+                            parent
+                        };
+                        let temp_dir = TempDir::with_prefix_in(TEMPDIR_PREFIX, tempdir_parent)?;
+                        self.tmp_dirs.insert(temp_dir.path().into());
+                        VolumeInfo::SupportsCompression {
+                            temp_dir: Some(temp_dir),
+                        }
                     }
                 } else {
                     VolumeInfo::NoCompression

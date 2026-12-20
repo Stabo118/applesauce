@@ -1,14 +1,17 @@
 use crate::progress::{ProgressBarWriter, ProgressBars, Verbosity};
 use applesauce::compressor::Kind;
-use applesauce::{info, Stats};
+use applesauce::{info, ScanOptions, Stats};
 use cfg_if::cfg_if;
 use clap::Parser;
+use serde::Serialize;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufWriter, LineWriter};
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::{fmt, io};
 use tracing::metadata::LevelFilter;
 use tracing_chrome::ChromeLayerBuilder;
@@ -37,6 +40,14 @@ struct Cli {
 
     #[arg(short, long, global(true), action = clap::ArgAction::Count, conflicts_with = "verbose")]
     quiet: u8,
+
+    /// Number of worker threads to use
+    #[arg(short, long, global(true))]
+    jobs: Option<NonZeroUsize>,
+
+    /// Output results in JSON format
+    #[arg(long, global(true))]
+    json: bool,
 }
 
 impl Cli {
@@ -63,6 +74,37 @@ enum Commands {
 }
 
 #[derive(Debug, clap::Args)]
+struct FilterArgs {
+    /// Simulate without modifying files or creating temp directories
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Include hidden files and directories (starting with `.`)
+    #[arg(long)]
+    include_hidden: bool,
+
+    /// Skip files smaller than this size in bytes
+    #[arg(long)]
+    min_size: Option<u64>,
+
+    /// Exclude files and directories matching these glob patterns
+    #[arg(long)]
+    exclude: Vec<String>,
+}
+
+impl FilterArgs {
+    fn into_scan_options(self, force: bool) -> ScanOptions {
+        ScanOptions {
+            dry_run: self.dry_run,
+            include_hidden: self.include_hidden,
+            min_size: self.min_size,
+            exclude: self.exclude,
+            force,
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
 struct Decompress {
     /// Paths to recursively decompress
     #[arg(required = true)]
@@ -79,8 +121,11 @@ struct Decompress {
     ///
     /// This is an extra safety check to ensure that the compressed file is exactly the same as the
     /// original file.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     verify: bool,
+
+    #[command(flatten)]
+    filter: FilterArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -100,7 +145,8 @@ struct Compress {
     /// The minimum compression ratio
     ///
     /// Files will be skipped if they compress to a larger size than this ratio
-    /// of the original size
+    /// of the original size. Large files (>= 1 MiB) with a ratio below 1.0 bail
+    /// out early if the first 512 KiB do not compress.
     ///
     /// A value of 0.0 (or less) will skip all files
     /// A value of 1.0 will only skip files which cannot be compressed at all
@@ -117,8 +163,15 @@ struct Compress {
     ///
     /// This is an extra safety check to ensure that the compressed file is exactly the same as the
     /// original file.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     verify: bool,
+
+    #[command(flatten)]
+    filter: FilterArgs,
+
+    /// Recompress files that are already compressed
+    #[arg(short, long, alias = "recompress")]
+    force: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -186,7 +239,35 @@ fn chrome_tracing_file(path: Option<&Path>) -> Option<impl io::Write> {
     Some(BufWriter::new(file))
 }
 
-fn main() {
+static CANCEL_TOKEN: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+extern "C" fn handle_signal(sig: libc::c_int) {
+    if let Some(token) = CANCEL_TOKEN.get() {
+        if token.swap(true, Ordering::SeqCst) {
+            // Second signal: restore default behavior and exit immediately.
+            // SAFETY: signal and raise are async-signal-safe POSIX functions.
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
+    }
+}
+
+fn install_signal_handlers(token: Arc<AtomicBool>) {
+    let _ = CANCEL_TOKEN.set(token);
+    // SAFETY: sigaction struct is valid when zeroed with sa_sigaction set to our extern "C" handler.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as libc::sighandler_t;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+fn main() -> ExitCode {
     let cli = Cli::parse();
     let verbosity = cli.verbosity();
 
@@ -201,7 +282,12 @@ fn main() {
         layer
     });
 
-    let progress_bars = ProgressBars::new(cli.verbosity());
+    let json_output = cli.json;
+    let progress_bars = ProgressBars::new(if json_output {
+        Verbosity::Quiet
+    } else {
+        cli.verbosity()
+    });
     let fmt_writer = Mutex::new(LineWriter::new(ProgressBarWriter::new(
         progress_bars.multi_progress().clone(),
         io::stderr(),
@@ -228,6 +314,8 @@ fn main() {
             minimum_compression_ratio,
             level,
             verify,
+            filter,
+            force,
         }) => {
             let kind: Kind = compression.into();
 
@@ -235,57 +323,75 @@ fn main() {
                 tracing::warn!("Compression level is ignored for non-zlib compression");
             }
 
-            let mut compressor = applesauce::FileCompressor::new();
-            let stats = compressor.recursive_compress(
+            let dry_run = filter.dry_run;
+            let options = filter.into_scan_options(force);
+            let (mut compressor, cancel) = make_compressor(cli.jobs);
+            let stats = compressor.recursive_compress_with_options(
                 paths.iter().map(Path::new),
                 kind,
                 minimum_compression_ratio,
                 level,
                 &progress_bars,
                 verify,
+                options,
             );
             progress_bars.finish();
             drop(progress_bars);
-            tracing::info!("Finished compressing");
-            if verbosity >= Verbosity::Normal {
-                // It seems dropping the progress bars may not be synchronous, so wait a little bit
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                display_stats(&stats, true);
-            }
+            finish_operation(&stats, &cancel, "compress", dry_run, json_output, verbosity)
         }
         Commands::Decompress(Decompress {
             paths,
             manual,
             verify,
+            filter,
         }) => {
-            let mut compressor = applesauce::FileCompressor::new();
-            let stats = compressor.recursive_decompress(
+            let dry_run = filter.dry_run;
+            let options = filter.into_scan_options(false);
+            let (mut compressor, cancel) = make_compressor(cli.jobs);
+            let stats = compressor.recursive_decompress_with_options(
                 paths.iter().map(Path::new),
                 manual,
                 &progress_bars,
                 verify,
+                options,
             );
             progress_bars.finish();
-            tracing::info!("Finished decompressing");
-            if verbosity >= Verbosity::Normal {
-                display_stats(&stats, false);
-            }
+            drop(progress_bars);
+            finish_operation(
+                &stats,
+                &cancel,
+                "decompress",
+                dry_run,
+                json_output,
+                verbosity,
+            )
         }
         Commands::Info(info) => {
+            let mut had_error = false;
+            let mut json_entries = Vec::new();
             for path in info.paths {
                 if path.is_dir() {
-                    let info = info::get_recursive(&path);
-                    let info = match info {
+                    let info = match info::get_recursive(&path) {
                         Ok(info) => info,
                         Err(e) => {
-                            tracing::error!(
-                                "error reading compression info for {}: {}",
-                                path.display(),
-                                e,
-                            );
+                            record_info_error(&path, &e, json_output, &mut json_entries);
+                            had_error = true;
                             continue;
                         }
                     };
+                    if json_output {
+                        json_entries.push(InfoEntryJson::Directory {
+                            path: path.display().to_string(),
+                            num_compressed_files: info.num_compressed_files,
+                            num_files: info.num_files,
+                            num_folders: info.num_folders,
+                            total_uncompressed_size: info.total_uncompressed_size,
+                            total_compressed_size: info.total_compressed_size,
+                            compression_savings_percent: info.compression_savings_fraction()
+                                * 100.0,
+                        });
+                        continue;
+                    }
                     println!("\n{}:", path.display());
 
                     println!("Number of compressed files: {}", info.num_compressed_files);
@@ -306,18 +412,42 @@ fn main() {
                         info.compression_savings_fraction() * 100.0,
                     );
                 } else {
-                    let info = info::get(&path);
-                    let info = match info {
+                    let info = match info::get(&path) {
                         Ok(info) => info,
                         Err(e) => {
-                            tracing::error!(
-                                "error reading compression info for {}: {}",
-                                path.display(),
-                                e,
-                            );
+                            record_info_error(&path, &e, json_output, &mut json_entries);
+                            had_error = true;
                             continue;
                         }
                     };
+                    if json_output {
+                        let compression_type = info
+                            .decmpfs_info
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .map(|d| d.compression_type.to_string());
+                        let decmpfs_orig_size = info
+                            .decmpfs_info
+                            .as_ref()
+                            .and_then(|r| r.as_ref().ok())
+                            .map(|d| d.orig_file_size);
+                        json_entries.push(InfoEntryJson::File {
+                            path: path.display().to_string(),
+                            is_compressed: info.is_compressed,
+                            compression_type,
+                            decmpfs_orig_size,
+                            uncompressed_size: info.stat_size,
+                            on_disk_size: info.on_disk_size,
+                            compression_savings_percent: if info.is_compressed {
+                                Some((1.0 - info.compressed_fraction()) * 100.0)
+                            } else {
+                                None
+                            },
+                            xattr_count: info.xattr_count,
+                            total_xattr_size: info.total_xattr_size,
+                        });
+                        continue;
+                    }
                     if info.is_compressed {
                         println!("{} is compressed", path.display());
                     } else {
@@ -361,8 +491,142 @@ fn main() {
                     );
                 }
             }
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json_entries).expect("serialize info json")
+                );
+            }
+            if had_error {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
+}
+
+fn make_compressor(jobs: Option<NonZeroUsize>) -> (applesauce::FileCompressor, Arc<AtomicBool>) {
+    let compressor = match jobs {
+        Some(jobs) => applesauce::FileCompressor::with_threads(jobs.get()),
+        None => applesauce::FileCompressor::new(),
+    };
+    let cancel = compressor.cancel_token();
+    install_signal_handlers(Arc::clone(&cancel));
+    (compressor, cancel)
+}
+
+fn finish_operation(
+    stats: &Stats,
+    cancel: &AtomicBool,
+    mode: &str,
+    dry_run: bool,
+    json_output: bool,
+    verbosity: Verbosity,
+) -> ExitCode {
+    if cancel.load(Ordering::Relaxed) {
+        eprintln!("Interrupted, cleaned up temporary files.");
+        return ExitCode::from(130);
+    }
+    tracing::info!("Finished {mode}ing");
+    if json_output {
+        print_summary_json(stats, mode, dry_run);
+    } else if verbosity >= Verbosity::Normal {
+        if dry_run {
+            println!("(dry-run)");
+        }
+        display_stats(stats, mode == "compress");
+    }
+    if stats.errors.load(Ordering::Relaxed) > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn record_info_error(
+    path: &Path,
+    err: &io::Error,
+    json_output: bool,
+    json_entries: &mut Vec<InfoEntryJson>,
+) {
+    let message = format!(
+        "error reading compression info for {}: {err}",
+        path.display()
+    );
+    tracing::error!("{message}");
+    if json_output {
+        json_entries.push(InfoEntryJson::Error {
+            path: path.display().to_string(),
+            error: err.to_string(),
+        });
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+#[derive(Serialize)]
+struct SummaryJson<'a> {
+    mode: &'a str,
+    dry_run: bool,
+    total_files: u64,
+    compressed_files_start: u64,
+    compressed_files_final: u64,
+    incompressible_files: u64,
+    errors: u64,
+    total_file_sizes: u64,
+    on_disk_size_start: u64,
+    on_disk_size_final: u64,
+    savings_percent: f64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum InfoEntryJson {
+    File {
+        path: String,
+        is_compressed: bool,
+        compression_type: Option<String>,
+        decmpfs_orig_size: Option<u64>,
+        uncompressed_size: u64,
+        on_disk_size: u64,
+        compression_savings_percent: Option<f64>,
+        xattr_count: u32,
+        total_xattr_size: u64,
+    },
+    Directory {
+        path: String,
+        num_compressed_files: u32,
+        num_files: u32,
+        num_folders: u32,
+        total_uncompressed_size: u64,
+        total_compressed_size: u64,
+        compression_savings_percent: f64,
+    },
+    Error {
+        path: String,
+        error: String,
+    },
+}
+
+fn print_summary_json(stats: &Stats, mode: &str, dry_run: bool) {
+    let summary = SummaryJson {
+        mode,
+        dry_run,
+        total_files: stats.files.load(Ordering::Relaxed),
+        compressed_files_start: stats.compressed_file_count_start.load(Ordering::Relaxed),
+        compressed_files_final: stats.compressed_file_count_final.load(Ordering::Relaxed),
+        incompressible_files: stats.incompressible_file_count.load(Ordering::Relaxed),
+        errors: stats.errors.load(Ordering::Relaxed),
+        total_file_sizes: stats.total_file_sizes.load(Ordering::Relaxed),
+        on_disk_size_start: stats.compressed_size_start.load(Ordering::Relaxed),
+        on_disk_size_final: stats.compressed_size_final.load(Ordering::Relaxed),
+        savings_percent: stats.compression_change_portion() * 100.0,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).expect("serialize summary json")
+    );
 }
 
 pub fn display_stats(stats: &Stats, compress_mode: bool) {

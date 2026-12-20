@@ -3,10 +3,27 @@ use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+use std::ptr;
+
+const FSOPT_ATTR_CMN_EXTENDED: libc::c_uint = 0x0000_0020;
+const ATTR_CMNEXT_CLONE_REFCNT: libc::attrgroup_t = 0x0000_1000;
+
+fn with_path_cstr<R>(path: &Path, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<R> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() < 512 && !bytes.contains(&0) {
+        let mut stack = [0u8; 512];
+        stack[..bytes.len()].copy_from_slice(bytes);
+        let cstr = CStr::from_bytes_with_nul(&stack[..=bytes.len()]).expect("trailing nul byte");
+        return f(cstr);
+    }
+    let cstr = CString::new(bytes)?;
+    f(&cstr)
+}
 
 use crate::volumes::Volumes;
 use crate::xattr;
@@ -74,6 +91,9 @@ pub enum FileCompressionState {
 impl AfscFileInfo {
     #[must_use]
     pub fn compressed_fraction(&self) -> f64 {
+        if self.stat_size == 0 {
+            return 1.0;
+        }
         self.on_disk_size as f64 / self.stat_size as f64
     }
 }
@@ -92,6 +112,9 @@ pub struct AfscFolderInfo {
 impl AfscFolderInfo {
     #[must_use]
     pub fn compressed_fraction(&self) -> f64 {
+        if self.total_uncompressed_size == 0 {
+            return 1.0;
+        }
         self.total_compressed_size as f64 / self.total_uncompressed_size as f64
     }
 
@@ -115,7 +138,7 @@ pub fn get_recursive(path: &Path) -> io::Result<AfscFolderInfo> {
                 result.num_compressed_files += 1;
                 result.total_compressed_size += info.on_disk_size;
             } else {
-                result.total_compressed_size += info.stat_size;
+                result.total_compressed_size += info.stat_size.min(info.on_disk_size);
             }
             result.total_uncompressed_size += info.stat_size;
         } else if file_type.is_dir() {
@@ -161,33 +184,23 @@ pub fn get_compression_state(
         Err(e) => return FileCompressionState::Incompressible(IncompressibleReason::IoError(e)),
     };
 
-    // TODO: Try a local buffer for non-alloc fast path
-    let path = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(path) => path,
-        Err(e) => {
-            return FileCompressionState::Incompressible(IncompressibleReason::IoError(e.into()))
+    let res = with_path_cstr(path, |path| {
+        if xattr::is_present(path, resource_fork::XATTR_NAME)? {
+            return Ok(FileCompressionState::Incompressible(
+                IncompressibleReason::HasRequiredXattr,
+            ));
         }
-    };
-    match xattr::is_present(&path, resource_fork::XATTR_NAME) {
-        Ok(true) => {
-            return FileCompressionState::Incompressible(IncompressibleReason::HasRequiredXattr);
+        if xattr::is_present(path, decmpfs::XATTR_NAME)? {
+            return Ok(FileCompressionState::Incompressible(
+                IncompressibleReason::HasRequiredXattr,
+            ));
         }
-        Ok(false) => {}
-        Err(e) => {
-            return FileCompressionState::Incompressible(IncompressibleReason::IoError(e));
-        }
-    };
-    match xattr::is_present(&path, decmpfs::XATTR_NAME) {
-        Ok(true) => {
-            return FileCompressionState::Incompressible(IncompressibleReason::HasRequiredXattr);
-        }
-        Ok(false) => {}
-        Err(e) => {
-            return FileCompressionState::Incompressible(IncompressibleReason::IoError(e));
-        }
-    };
-
-    FileCompressionState::Compressible
+        Ok(FileCompressionState::Compressible)
+    });
+    match res {
+        Ok(state) => state,
+        Err(e) => FileCompressionState::Incompressible(IncompressibleReason::IoError(e)),
+    }
 }
 
 pub fn get(path: &Path) -> io::Result<AfscFileInfo> {
@@ -195,38 +208,37 @@ pub fn get(path: &Path) -> io::Result<AfscFileInfo> {
 
     let on_disk_size = round_to_block_size(metadata.blocks() * 512, metadata.st_blksize());
 
-    // TODO: Try a local buffer for non-alloc fast path
-    let path = CString::new(path.as_os_str().as_bytes())?;
-
     let mut total_xattr_size = 0;
     let mut xattr_count = 0;
     let mut resource_fork_size = None;
     let mut decmpfs_info = None;
-    xattr::with_names(&path, |xattr_name| {
-        if xattr_name == decmpfs::XATTR_NAME {
-            debug_assert!(decmpfs_info.is_none());
-            let info = get_decmpfs_info(&path)?;
-            decmpfs_info = Some(info);
-        } else {
-            let maybe_len = xattr::len(&path, xattr_name)?;
-            let len = maybe_len.ok_or_else(|| {
-                io::Error::other(format!(
-                    "file claimed to have xattr '{}', but it has no len",
-                    xattr_name.to_string_lossy()
-                ))
-            })?;
-            let len = u64::try_from(len).unwrap();
-
-            if xattr_name == resource_fork::XATTR_NAME {
-                debug_assert!(resource_fork_size.is_none());
-                resource_fork_size = Some(len);
+    with_path_cstr(path, |path| {
+        xattr::with_names(path, |xattr_name| {
+            if xattr_name == decmpfs::XATTR_NAME {
+                debug_assert!(decmpfs_info.is_none());
+                let info = get_decmpfs_info(path)?;
+                decmpfs_info = Some(info);
             } else {
-                xattr_count += 1;
-                total_xattr_size += len;
-            }
-        }
+                let maybe_len = xattr::len(path, xattr_name)?;
+                let len = maybe_len.ok_or_else(|| {
+                    io::Error::other(format!(
+                        "file claimed to have xattr '{}', but it has no len",
+                        xattr_name.to_string_lossy()
+                    ))
+                })?;
+                let len = u64::try_from(len).unwrap();
 
-        Ok(())
+                if xattr_name == resource_fork::XATTR_NAME {
+                    debug_assert!(resource_fork_size.is_none());
+                    resource_fork_size = Some(len);
+                } else {
+                    xattr_count += 1;
+                    total_xattr_size += len;
+                }
+            }
+
+            Ok(())
+        })
     })?;
 
     Ok(AfscFileInfo {
@@ -253,5 +265,46 @@ fn decmpfs_info_from_bytes(data: &[u8]) -> Result<DecmpfsInfo, decmpfs::DecodeEr
         compression_type: value.compression_type,
         attribute_size: data.len().try_into().unwrap(),
         orig_file_size: value.uncompressed_size,
+    })
+}
+
+pub(crate) fn clone_refcnt(path: &Path) -> io::Result<Option<u32>> {
+    #[repr(C, packed(4))]
+    struct CloneRefCntBuf {
+        len: u32,
+        returned_attrs: libc::attribute_set_t,
+        clone_refcnt: u32,
+    }
+
+    with_path_cstr(path, |path| {
+        // SAFETY: All fields of libc::attrlist are plain integers where zero is valid.
+        let mut attrs = unsafe { MaybeUninit::<libc::attrlist>::zeroed().assume_init() };
+        attrs.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        attrs.commonattr = libc::ATTR_CMN_RETURNED_ATTRS;
+        attrs.forkattr = ATTR_CMNEXT_CLONE_REFCNT;
+
+        let mut buf = MaybeUninit::<CloneRefCntBuf>::zeroed();
+        // SAFETY:
+        //   `path` is a valid null-terminated C string.
+        //   `attrs` is initialized with the requested attributes.
+        //   `buf` is valid writable memory of size `size_of_val(&buf)`.
+        let rc = unsafe {
+            libc::getattrlist(
+                path.as_ptr(),
+                ptr::addr_of_mut!(attrs).cast(),
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf),
+                libc::FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `buf` was zero-initialized and populated by a successful `getattrlist` call.
+        let buf = unsafe { buf.assume_init() };
+        if buf.returned_attrs.forkattr & ATTR_CMNEXT_CLONE_REFCNT == 0 {
+            return Ok(None);
+        }
+        Ok(Some(buf.clone_refcnt))
     })
 }
