@@ -17,6 +17,7 @@ pub enum SkipReason {
     ApfsClone,
     TooSmall(u64),
     Excluded,
+    PermissionDenied,
 }
 
 impl From<IncompressibleReason> for SkipReason {
@@ -91,6 +92,7 @@ impl fmt::Display for SkipReason {
             SkipReason::ApfsClone => write!(f, "APFS clone (shares blocks with other files)"),
             SkipReason::TooSmall(size) => write!(f, "File too small: {size} bytes"),
             SkipReason::Excluded => write!(f, "Excluded by pattern"),
+            SkipReason::PermissionDenied => write!(f, "Parent directory is not writable"),
         }
     }
 }

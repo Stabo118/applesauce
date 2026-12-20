@@ -1129,4 +1129,33 @@ mod tests {
         let new_contents = recursive_read(dir.path());
         assert_entries_equal(&orig_contents, &new_contents);
     }
+
+    #[test]
+    fn skip_read_only_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ro = dir.path().join("ro");
+        fs::create_dir(&ro).unwrap();
+        let file = ro.join("file.bin");
+        fs::write(&file, vec![0u8; 64 * 1024]).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let progress = MockProgress {
+            skip_reasons: Mutex::new(HashMap::new()),
+        };
+        let mut fc = FileCompressor::new();
+        let stats = fc.recursive_compress([dir.path()], Kind::default(), 1.0, 2, &progress, false);
+
+        // Restore write permission before asserting so TempDir cleanup always succeeds.
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(stats.errors.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let skip_reasons = progress.skip_reasons.into_inner().unwrap();
+        assert!(matches!(
+            skip_reasons.get(&file),
+            Some(SkipReason::PermissionDenied)
+        ));
+        assert!(!info::get(&file).unwrap().is_compressed);
+    }
 }

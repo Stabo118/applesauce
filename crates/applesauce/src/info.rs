@@ -13,7 +13,10 @@ use std::ptr;
 const FSOPT_ATTR_CMN_EXTENDED: libc::c_uint = 0x0000_0020;
 const ATTR_CMNEXT_CLONE_REFCNT: libc::attrgroup_t = 0x0000_1000;
 
-fn with_path_cstr<R>(path: &Path, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<R> {
+pub(crate) fn with_path_cstr<R>(
+    path: &Path,
+    f: impl FnOnce(&CStr) -> io::Result<R>,
+) -> io::Result<R> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() < 512 && !bytes.contains(&0) {
         let mut stack = [0u8; 512];

@@ -269,7 +269,7 @@ impl BackgroundThreads {
         let stats = &operation.stats;
         let chan = self.reader.chan();
 
-        walker.run(&operation, |metadata, path, dir_reset| {
+        walker.run(&operation, |metadata, path, dir_reset, parent_writable| {
             if operation.is_cancelled() {
                 return;
             }
@@ -288,6 +288,10 @@ impl BackgroundThreads {
                     progress.file_skipped(&path, SkipReason::TooSmall(metadata.len()));
                     return;
                 }
+            }
+            if !parent_writable {
+                progress.file_skipped(&path, SkipReason::PermissionDenied);
+                return;
             }
             let link_count = metadata.nlink();
             if link_count > 1 {

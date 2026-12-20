@@ -148,7 +148,8 @@ impl Progress for ProgressBars {
             | SkipReason::NotCompressed
             | SkipReason::EmptyFile
             | SkipReason::TooSmall(_)
-            | SkipReason::Excluded => Verbosity::Verbose,
+            | SkipReason::Excluded
+            | SkipReason::PermissionDenied => Verbosity::Verbose,
             SkipReason::TooLarge(_)
             | SkipReason::ReadError(_)
             | SkipReason::ZfsFilesystem
